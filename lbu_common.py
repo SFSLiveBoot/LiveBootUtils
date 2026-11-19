@@ -2067,7 +2067,7 @@ dl = Downloader()
 
 
 class ChecksumFile(FSPath):
-    std_name = "sha256sum.txt"
+    std_name = "SHA256SUMS"
 
     def update(self, target, checksum):
         relpath = os.path.relpath(target.path, self.parent_directory.path)
