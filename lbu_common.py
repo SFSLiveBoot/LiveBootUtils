@@ -1254,10 +1254,17 @@ class SFSBuilder(object):
                     raise
             else:
                 raise
+        cksum_file = ChecksumFile.set_for(self.target)
         self.target.replace_file(dst_temp)
         if remount_ro:
             run_command(["mount", "-o", "remount,ro", target_mnt.path])
         sfs_finder.register_sfs(self.target)
+        if cksum_file:
+            # checksum_file can only have come from $SFS_CHECKSUM_FILE here, so
+            # it need not exist yet; create it to avoid failing the rebuild.
+            if not cksum_file.exists:
+                cksum_file.open("a").close()
+            self.target.update_checksum_file()
 
 
 class SFSDirectory(object):
@@ -2096,6 +2103,29 @@ class ChecksumFile(FSPath):
             if not fs_dir.path or fs_dir.path == "/":
                 break
 
+    @classmethod
+    def resolve_for(cls, target):
+        """Return the checksum file to keep updated for target, or None.
+
+        $SFS_CHECKSUM_FILE overrides automatic lookup: a non-empty value is used
+        as the file name/path, an empty value disables checksum updating.
+        """
+        cksum_file = os.environ.get("SFS_CHECKSUM_FILE", None)
+        if cksum_file == "":
+            return None
+        elif cksum_file is None:
+            return cls.find_in_parents_of(target)
+        else:
+            return cls(cksum_file)
+
+    @classmethod
+    def set_for(cls, target):
+        """Assign resolved checksum file to target, if there is one."""
+        cksum_file = cls.resolve_for(target)
+        if cksum_file:
+            target.checksum_file = cksum_file
+            return cksum_file
+
 
 class SFSFile(FSPath):
     UPTDCHECK_PATH = os.path.join(SFSBuilder.SFS_SRC_D, ".check-up-to-date")
@@ -2378,11 +2408,35 @@ class SFSFile(FSPath):
         dst_fobj.close()
         self.replace_file(dst_temp, create_stamp)
         info("File digest: %s", checksum.hexdigest())
-        if self.checksum_file:
-            self.checksum_file.update(self, checksum.hexdigest())
+        self.record_checksum(checksum.hexdigest())
         if remount_mnt is not None:
             run_command(["mount", "-o", "remount,ro", remount_mnt.path], as_user="root")
         sfs_finder.register_sfs(self)
+
+    def record_checksum(self, digest, cksum_file=None):
+        """Record a known digest in the checksum file of this SFS."""
+        if cksum_file is None:
+            cksum_file = self.checksum_file
+        if cksum_file:
+            cksum_file.update(self, digest)
+        return cksum_file
+
+    def update_checksum_file(self, cksum_file=None):
+        """Compute digest of this file and record it in the checksum file."""
+        if cksum_file is None:
+            cksum_file = self.checksum_file
+        if not cksum_file:
+            return None
+        checksum = self.checksum_algo()
+        with self.open() as f:
+            while True:
+                data = f.read(self.chunk_size)
+                if not data:
+                    break
+                checksum.update(data)
+        digest = checksum.hexdigest()
+        self.record_checksum(digest, cksum_file)
+        return digest
 
     @cached_property
     def needs_update(self):
@@ -3315,15 +3369,7 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
                 print(sfs.path)
                 continue
             dst_sfs = sfs.curlink_sfs()
-            cksum_file = os.environ.get("SFS_CHECKSUM_FILE", None)
-            if cksum_file == "":
-                pass
-            elif cksum_file is None:
-                cksum_file = ChecksumFile.find_in_parents_of(dst_sfs)
-            else:
-                cksum_file = ChecksumFile(cksum_file)
-            if cksum_file:
-                dst_sfs.checksum_file = cksum_file
+            ChecksumFile.set_for(dst_sfs)
             if source_dir == "--auto-rebuild":
                 if dst_sfs.git_source:
                     info("Git repo for %s: %s", dst_sfs.basename, dst_sfs.git_source)
