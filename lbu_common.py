@@ -2256,6 +2256,91 @@ class ChecksumFile(FSPath):
         if isinstance(sig_file, FSPathURLMixin):
             sig_file.wait_pending_write()
 
+    def lookup(self, target):
+        """Return the checksum recorded for target in this file, or None."""
+        relpath = os.path.relpath(target.path, self.parent_directory.path)
+        try:
+            with self.open("rb") as f:
+                content = f.read()
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            content = b""
+        for line in content.decode("utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == relpath:
+                return parts[0]
+        return None
+
+    def verify_signature(self):
+        """Verify the signature of this checksum file with ssh-keygen(1).
+
+        The signature file <checksum-file>.sig is expected next to the
+        checksum file, created with "ssh-keygen -Y sign". The ed25519
+        public key for verification is read from the $SFS_SIGN_PUBKEY
+        environment variable, either as the key data itself (like the
+        cksum_pkey= boot parameter: "ssh-ed25519 <base64>" or just the
+        base64 part) or as the path of a public key file.
+
+        Does nothing if there is no signature file, or no public key is set.
+        Raises BadArgumentsError if verification is not successful.
+        """
+        sig_file = FSPath(self.path + ".sig")
+        if not sig_file.exists:
+            return
+        key_data = os.environ.get("SFS_SIGN_PUBKEY", "")
+        if key_data and os.path.isfile(key_data):
+            with open(key_data) as key_f:
+                key_data = key_f.readline()
+        key_data = key_data.strip()
+        if not key_data:
+            warning(
+                "Not verifying %s signature: $SFS_SIGN_PUBKEY is not set",
+                sig_file.path,
+            )
+            return
+        key_parts = key_data.split()
+        if len(key_parts) > 1:
+            keytype, keydata = key_parts[0], key_parts[1]
+        else:
+            keytype, keydata = "ssh-ed25519", key_parts[0]
+        with tempfile.TemporaryDirectory(prefix="lbu-sig-") as tmp_dir:
+            sums_tmp = os.path.join(tmp_dir, "sums")
+            sig_tmp = os.path.join(tmp_dir, "sums.sig")
+            allowed_tmp = os.path.join(tmp_dir, "allowed_signers")
+            try:
+                for src_obj, dest_path in ((self, sums_tmp), (sig_file, sig_tmp)):
+                    with open(dest_path, "wb") as dest_f, src_obj.open("rb") as src_f:
+                        dest_f.write(src_f.read())
+                with open(allowed_tmp, "w") as allowed_f:
+                    allowed_f.write("signer %s %s\n" % (keytype, keydata))
+                with open(sums_tmp, "rb") as sums_f:
+                    run_command(
+                        [
+                            "ssh-keygen",
+                            "-Y",
+                            "verify",
+                            "-f",
+                            allowed_tmp,
+                            "-I",
+                            "signer",
+                            "-n",
+                            "file",
+                            "-s",
+                            sig_tmp,
+                        ],
+                        stdin=sums_f,
+                    )
+            except (CommandFailed, OSError) as e:
+                detail = (
+                    getattr(e, "stderr", "")
+                    or getattr(e, "stdout", "")
+                    or str(e)
+                )
+                raise BadArgumentsError(
+                    "Signature verification failed for %s: %s" % (self.path, detail)
+                )
+
     @classmethod
     def find_in_parents_of(cls, target):
         fs_dir = target.parent_directory
@@ -2293,6 +2378,39 @@ class ChecksumFile(FSPath):
         if cksum_file:
             target.checksum_file = cksum_file
             return cksum_file
+
+
+class SourceChecksums(object):
+    """Checksum entries of an update source, from its SHA256SUMS file.
+
+    When the source of update-sfs has a SHA256SUMS file, the SFS files to be
+    installed must be listed in it, and their data must match the recorded
+    checksum. If the source also has a SHA256SUMS.sig signature, it is
+    verified with the public key from $SFS_SIGN_PUBKEY (see
+    ChecksumFile.verify_signature); without a public key, the checksums of
+    the retrieved files are still verified against the checksum file.
+    """
+
+    def __init__(self):
+        self._verified = set()
+
+    def expected_checksum(self, sfs):
+        """Return the checksum sfs should have according to the source's
+        SHA256SUMS, or None if the source has no checksum file.
+
+        Raises BadArgumentsError if the signature of the checksum file does
+        not verify, and FilesystemError if sfs is not listed in it.
+        """
+        cksum_file = ChecksumFile.find_in_parents_of(sfs)
+        if cksum_file is None:
+            return None
+        if cksum_file.path not in self._verified:
+            cksum_file.verify_signature()
+            self._verified.add(cksum_file.path)
+        checksum = cksum_file.lookup(sfs)
+        if checksum is None:
+            raise FilesystemError("not listed in %s" % cksum_file.path)
+        return checksum
 
 
 class SFSFile(FSPath):
@@ -2521,7 +2639,7 @@ class SFSFile(FSPath):
             builder.run_env.update(**env)
         builder.build()
 
-    def replace_with(self, other, progress_cb=None):
+    def replace_with(self, other, progress_cb=None, expect_checksum=None):
         dst_temp = FSPath("%s.NEW.%s" % (self.path, os.getpid()))
         remount_mnt = None
         try:
@@ -2574,12 +2692,32 @@ class SFSFile(FSPath):
             except OSError:
                 pass
         dst_fobj.close()
-        self.replace_file(dst_temp, create_stamp)
-        info("File digest: %s", checksum.hexdigest())
-        self.record_checksum(checksum.hexdigest())
+        replace = True
+        if expect_checksum is not None:
+            digest = checksum.hexdigest()
+            if digest != expect_checksum:
+                failed_name = "%s.FAILED.%s" % (
+                    self.path,
+                    create_stamp or int(time.time()),
+                )
+                warning(
+                    "Not replacing %s: checksum mismatch (expected %s, got %s),"
+                    " new file kept as %s",
+                    self.path,
+                    expect_checksum,
+                    digest,
+                    failed_name,
+                )
+                dst_temp.rename(failed_name)
+                replace = False
+        if replace:
+            self.replace_file(dst_temp, create_stamp)
+            info("File digest: %s", checksum.hexdigest())
+            self.record_checksum(checksum.hexdigest())
         if remount_mnt is not None:
             run_command(["mount", "-o", "remount,ro", remount_mnt.path], as_user="root")
-        sfs_finder.register_sfs(self)
+        if replace:
+            sfs_finder.register_sfs(self)
 
     def record_checksum(self, digest, cksum_file=None):
         """Record a known digest in the checksum file of this SFS."""
@@ -3275,6 +3413,7 @@ def run_command(
     as_user=None,
     stdout_proc=None,
     stderr_proc=None,
+    stdin=None,
 ):
     if as_user is not None:
         if isinstance(as_user, int):
@@ -3303,7 +3442,12 @@ def run_command(
     debug("Running: %r", cmd)
 
     proc = subprocess.Popen(
-        cmd, env=cmd_env, cwd=cwd, stderr=subprocess.PIPE, stdout=subprocess.PIPE
+        cmd,
+        env=cmd_env,
+        cwd=cwd,
+        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stdin=stdin,
     )
     stdout_buf = []
     stderr_buf = []
@@ -3507,6 +3651,7 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
                     lbe = lbe_bn
             target_dirs.append(SFSDirectory(lbe))
     skip_sfs = set(os.environ.get("SFS_UPDATE_SKIP", "").split(","))
+    source_sums = SourceChecksums()
     for target_dir in target_dirs:
         last_dir = None
         target_dir_all_sfs = target_dir.all_sfs
@@ -3563,6 +3708,13 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
             if src_sfs is None:
                 warning("Not found from update source, skipping: %s", dst_sfs.basename)
             elif src_sfs.create_stamp > dst_sfs.create_stamp:
+                expected_checksum = None
+                if not no_act:
+                    try:
+                        expected_checksum = source_sums.expected_checksum(src_sfs)
+                    except FilesystemError as e:
+                        warning("Not updating %s: %s", dst_sfs.basename, e)
+                        continue
                 info(
                     "Replacing %s from %s: %s > %s",
                     dst_sfs.basename,
@@ -3571,7 +3723,7 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
                     stamp2txt(dst_sfs.create_stamp),
                 )
                 if not no_act:
-                    dst_sfs.replace_with(src_sfs, progress_cb=pr_cls(src_sfs.file_size, label="Replacing %s" % (dst_sfs.basename,)))
+                    dst_sfs.replace_with(src_sfs, progress_cb=pr_cls(src_sfs.file_size, label="Replacing %s" % (dst_sfs.basename,)), expect_checksum=expected_checksum)
             elif src_sfs.create_stamp == dst_sfs.create_stamp:
                 info(
                     "Keeping same %s: %s",

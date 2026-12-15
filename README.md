@@ -40,3 +40,14 @@ key given in `$SFS_SIGN_KEY`:
 
 On boot, the ramdisk verifies the signature with the `cksum_pkey=` parameter
 (see [make-ramdisk](https://github.com/SFSLiveBoot/make-ramdisk)).
+
+When the update source (a local directory or an http/WebDAV URL) has its own
+`SHA256SUMS`, `update-sfs` only updates components listed in it, and checks
+that their data matches the recorded checksums before replacing anything (a
+component failing the check is not installed, the new file is kept as
+`<name>.FAILED.<stamp>`). If the source also has `SHA256SUMS.sig`, its
+signature is verified against `$SFS_SIGN_PUBKEY` — the ed25519 public key
+either as key data ("ssh-ed25519 <base64>", like the `cksum_pkey=` parameter)
+or as the path of a `.pub` file — and an invalid signature aborts the update.
+Without `$SFS_SIGN_PUBKEY`, the checksums of retrieved files are still
+verified, only the signature of the checksum file is not.
