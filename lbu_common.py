@@ -3741,6 +3741,31 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
                 )
 
 
+@cli_func(desc="Verify the .sig signature of a file (local path or http(s) URL)")
+def verify_sig(target):
+    """Verify the ssh-keygen signature <target>.sig of <target>, using the ed25519 public key from $SFS_SIGN_PUBKEY."""
+    target_f = ChecksumFile(target)
+    if not target_f.exists:
+        raise BadArgumentsError("no such file: %s" % target)
+    sig_file = FSPath(target_f.path + ".sig")
+    if not sig_file.exists:
+        warning("No signature file %s to verify", sig_file.path)
+        return
+    target_f.verify_signature()
+
+
+@cli_func(desc="Re-create the .sig signature of a file (local path or http(s) URL)")
+def update_sig(target):
+    """Re-create the ssh-keygen signature <target>.sig of <target>, using the ed25519 private key from $SFS_SIGN_KEY."""
+    target_f = ChecksumFile(target)
+    if not target_f.exists:
+        raise BadArgumentsError("no such file: %s" % target)
+    if not FSPath(target_f.path + ".sig").exists:
+        warning("No signature file %s.sig to update", target_f.path)
+        return
+    target_f.update_signature()
+
+
 @cli_func(desc="Build SFS directory from sources")
 def build_sfs_dir(dest_dir, source_list, source_url=None):
     sources = SourceList(source_list, source_url=source_url)
