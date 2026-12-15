@@ -2246,6 +2246,7 @@ class ChecksumFile(FSPath):
             sums_tmp = os.path.join(tmp_dir, "sums")
             with open(sums_tmp, "wb") as f:
                 f.write(content)
+            print("Updating signature of %s: " % self.path, end="", flush=True)
             run_command(
                 ["ssh-keygen", "-Y", "sign", "-f", key_file, "-n", "file", sums_tmp]
             )
@@ -2255,6 +2256,7 @@ class ChecksumFile(FSPath):
             f.write(sig_content)
         if isinstance(sig_file, FSPathURLMixin):
             sig_file.wait_pending_write()
+        print("OK")
 
     def lookup(self, target):
         """Return the checksum recorded for target in this file, or None."""
