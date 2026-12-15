@@ -21,3 +21,22 @@ Those scripts help to manage [SFSLiveBoot](https://github.com/SFSLiveBoot)-based
   - `sudo /opt/LiveBootUtils/lbu_cli.py update-sfs `_`https://mycompany.com/sfs-repo/`_
 - Automatically update running system's currently used components (based on their git sources, or `.check-up-to-date` script)
   - `sudo /opt/LiveBootUtils/lbu_cli.py update-sfs --auto-rebuild`
+
+### Checksums and signatures
+
+SFS components are tracked in a `SHA256SUMS` file, looked for in the
+component directory and its parents (or set with `$SFS_CHECKSUM_FILE`). It
+gets updated automatically when components are rebuilt or updated, also on
+remote http/WebDAV servers (the checksum file is updated on the server, not
+locally).
+
+If a `SHA256SUMS.sig` signature file exists next to the checksum file, it is
+re-created after updates with `ssh-keygen -Y sign`, using the ed25519 private
+key given in `$SFS_SIGN_KEY`:
+
+- create a signing key: `ssh-keygen -t ed25519 -N "" -f ~/.ssh/sfs-cksum.key`
+- for lbu to re-sign: `export SFS_SIGN_KEY=~/.ssh/sfs-cksum.key`
+- to sign manually: `ssh-keygen -Y sign -f $SFS_SIGN_KEY -n file SHA256SUMS`
+
+On boot, the ramdisk verifies the signature with the `cksum_pkey=` parameter
+(see [make-ramdisk](https://github.com/SFSLiveBoot/make-ramdisk)).

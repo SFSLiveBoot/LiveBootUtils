@@ -12,11 +12,13 @@ import fcntl
 import errno
 import select
 import subprocess
+import tempfile
 import urllib.request
 import urllib.error
 import urllib.parse
 import datetime
 import pwd
+import xml.etree.ElementTree
 
 import hashlib
 from logging import warning, info, debug
@@ -1262,7 +1264,8 @@ class SFSBuilder(object):
         if cksum_file:
             # checksum_file can only have come from $SFS_CHECKSUM_FILE here, so
             # it need not exist yet; create it to avoid failing the rebuild.
-            if not cksum_file.exists:
+            # (URL-based checksum files are created on demand when updated.)
+            if not cksum_file.exists and not isinstance(cksum_file, FSPathURLMixin):
                 cksum_file.open("a").close()
             self.target.update_checksum_file()
 
@@ -1399,8 +1402,12 @@ class FSPath(object):
             path_str.endswith(".sfs") or path_str.endswith(".sfs.OLD")
         ):
             cls = SFSFile
-        if isinstance(path, str) and (
-            path.startswith("http://") or path.startswith("https://")
+        if (
+            isinstance(path, str)
+            and (
+                path.startswith("http://") or path.startswith("https://")
+            )
+            and not issubclass(cls, FSPathURLMixin)
         ):
             cls = type(f"{cls.__name__}_url", (FSPathURLMixin, cls), {})
         return object.__new__(cls)
@@ -1637,6 +1644,13 @@ class FSPath(object):
 
     @cached_property
     def _parent_path(self):
+        if isinstance(self, FSPathURLMixin):
+            url = urllib.parse.urlsplit(self.path)
+            dir_part = url.path.rstrip("/")
+            parent_path = dir_part.rsplit("/", 1)[0] if "/" in dir_part else ""
+            return urllib.parse.urlunsplit(
+                (url.scheme, url.netloc, parent_path, url.query, url.fragment)
+            )
         parent_path = os.path.sep.join(
             os.path.realpath(self.path).rsplit(os.path.sep, 1)[:-1]
         )
@@ -1754,11 +1768,12 @@ class FSPathURLMixin:
     def exists(self):
         req = urllib.request.Request(self.path, method="HEAD")
         try:
-            resp = urllib.request.urlopen(req)
-        except urllib.request.HTTPError as e:
+            with urllib.request.urlopen(req) as resp:
+                return resp.code == 200
+        except urllib.error.HTTPError as e:
             if e.code == 404:
                 return False
-        return resp.code == 200
+            raise
 
     def open(self, mode="rb"):
         if mode == "rb":
@@ -1768,15 +1783,28 @@ class FSPathURLMixin:
             req = urllib.request.Request(
                 self.path, data=os.fdopen(fd_r, "rb"), method="PUT"
             )
+            # flush buffers before fork so the child does not duplicate them on exit
+            sys.stdout.flush()
+            sys.stderr.flush()
             self._write_pid = os.fork()
             if not self._write_pid:
                 os.close(fd_w)
                 resp = urllib.request.urlopen(req).read()
                 debug("PUT response: %r", resp)
-                os.close(fd_r)
                 exit(0)
+            # parent keeps only the write end; the fdopen'd read end belongs
+            # to the child, which closes it when it exits
+            req.data.close()
             return os.fdopen(fd_w, "wb")
         raise ValueError(f"Unknown mode: {mode}")
+
+    def wait_pending_write(self):
+        """Wait for the PUT process of a previous open("wb") to finish."""
+        if self._write_pid:
+            debug("waiting for writing to be finished")
+            os.waitpid(self._write_pid, 0)
+            debug("ok")
+            self._write_pid = None
 
     @classmethod
     def _rename_as_move(cls, dst, src):
@@ -1810,7 +1838,77 @@ class FSPathURLMixin:
             self, src if isinstance(src, FSPath) else FSPath(src)
         )
 
+    def _options_headers(self, path):
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(path, method="OPTIONS")
+            ) as resp:
+                return resp.headers
+        except urllib.error.HTTPError as e:
+            return e.headers
+        except OSError:
+            return {}
+
+    def _propfind_supported(self, path):
+        allow = self._options_headers(path).get("Allow", "")
+        return "PROPFIND" in [m.strip().upper() for m in allow.split(",")]
+
+    @staticmethod
+    def _propfind_entries(data):
+        """Yield (href, is_collection) pairs from a PROPFIND 207 response."""
+        try:
+            root = xml.etree.ElementTree.fromstring(data)
+        except xml.etree.ElementTree.ParseError as e:
+            raise BadArgumentsError("Invalid PROPFIND response: %s" % e)
+        for response in root:
+            if response.tag.rsplit("}", 1)[-1] != "response":
+                continue
+            href = None
+            is_collection = False
+            for el in response.iter():
+                tag = el.tag.rsplit("}", 1)[-1]
+                if tag == "href" and href is None:
+                    href = (el.text or "").strip()
+                elif tag == "resourcetype":
+                    is_collection = any(
+                        child.tag.rsplit("}", 1)[-1] == "collection" for child in el
+                    )
+            if href:
+                yield href, is_collection
+
+    def _walk_func_propfind(self, path):
+        req = urllib.request.Request(path, method="PROPFIND", headers={"Depth": "1"})
+        try:
+            with urllib.request.urlopen(req) as resp:
+                if resp.code != 207:
+                    raise BadArgumentsError(
+                        "PROPFIND status not OK: %s %s" % (resp.code, resp.msg)
+                    )
+                data = resp.read()
+        except urllib.error.HTTPError as e:
+            raise BadArgumentsError("PROPFIND failed: %s %s" % (e.code, e.msg))
+        dir_path = urllib.parse.urlsplit(path).path
+        if not dir_path.endswith("/"):
+            dir_path += "/"
+        dir_names = []
+        file_names = []
+        for href, is_collection in self._propfind_entries(data):
+            href_path = urllib.parse.urlsplit(href).path
+            if not href_path.startswith(dir_path):
+                continue
+            rel_name = href_path[len(dir_path) :].strip("/")
+            if not rel_name or "/" in rel_name:
+                continue
+            if is_collection:
+                dir_names.append(rel_name)
+            else:
+                file_names.append(rel_name)
+        yield path, dir_names, file_names
+
     def _walk_func(self, path):
+        if self._propfind_supported(path):
+            yield from self._walk_func_propfind(path)
+            return
         resp = urllib.request.urlopen(path)
         if not resp.code == 200:
             raise BadArgumentsError("Status code not OK: %s %s" % (resp.code, resp.msg))
@@ -2077,6 +2175,18 @@ class ChecksumFile(FSPath):
     std_name = "SHA256SUMS"
 
     def update(self, target, checksum):
+        if isinstance(self, FSPathURLMixin):
+            self._update_url(target, checksum)
+        else:
+            self._update_local(target, checksum)
+        try:
+            self.update_signature()
+        except (CommandFailed, OSError) as e:
+            warning(
+                "Failed to update %s.sig: %s", self.path, getattr(e, "stderr", None) or e
+            )
+
+    def _update_local(self, target, checksum):
         relpath = os.path.relpath(target.path, self.parent_directory.path)
         with self.open("r+") as f:
             while True:
@@ -2092,6 +2202,60 @@ class ChecksumFile(FSPath):
                         f.write(checksum)
                     break
 
+    def _update_url(self, target, checksum):
+        relpath = os.path.relpath(target.path, self.parent_directory.path)
+        try:
+            with self.open("rb") as f:
+                content = f.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            content = ""
+        lines = content.splitlines()
+        for i, line in enumerate(lines):
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == relpath:
+                if parts[0] != checksum:
+                    lines[i] = checksum + line[len(parts[0]) :]
+                break
+        else:
+            lines.append(f"{checksum}  {relpath}")
+        with self.open("wb") as f:
+            f.write(("\n".join(lines) + "\n").encode("utf-8"))
+        self.wait_pending_write()
+
+    def update_signature(self):
+        """Re-create the ssh-keygen(1) signature of the checksum file, if one exists.
+
+        The signature file is expected next to the checksum file, and is
+        created the same way as with make-ramdisk:
+        "ssh-keygen -Y sign -f <ed25519-key> -n file <checksum-file>".
+        The signing key (ssh-keygen format private key) is read from the
+        $SFS_SIGN_KEY environment variable.
+        """
+        sig_file = FSPath(self.path + ".sig")
+        if not sig_file.exists:
+            return
+        key_file = os.environ.get("SFS_SIGN_KEY")
+        if not key_file:
+            warning("Not updating %s: $SFS_SIGN_KEY is not set", sig_file.path)
+            return
+        with self.open("rb") as f:
+            content = f.read()
+        with tempfile.TemporaryDirectory(prefix="lbu-sig-") as tmp_dir:
+            sums_tmp = os.path.join(tmp_dir, "sums")
+            with open(sums_tmp, "wb") as f:
+                f.write(content)
+            run_command(
+                ["ssh-keygen", "-Y", "sign", "-f", key_file, "-n", "file", sums_tmp]
+            )
+            with open(sums_tmp + ".sig", "rb") as f:
+                sig_content = f.read()
+        with sig_file.open("wb") as f:
+            f.write(sig_content)
+        if isinstance(sig_file, FSPathURLMixin):
+            sig_file.wait_pending_write()
+
     @classmethod
     def find_in_parents_of(cls, target):
         fs_dir = target.parent_directory
@@ -2099,6 +2263,10 @@ class ChecksumFile(FSPath):
             test_file = fs_dir.join(cls.std_name)
             if test_file.exists:
                 return cls(test_file.path)
+            if isinstance(fs_dir, FSPathURLMixin) and not urllib.parse.urlsplit(
+                fs_dir.path
+            ).path.strip("/"):
+                break  # no parent directories above the URL root
             fs_dir = fs_dir.parent_directory
             if not fs_dir.path or fs_dir.path == "/":
                 break
