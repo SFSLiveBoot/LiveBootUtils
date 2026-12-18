@@ -2224,6 +2224,31 @@ class ChecksumFile(FSPath):
             f.write(("\n".join(lines) + "\n").encode("utf-8"))
         self.wait_pending_write()
 
+    def _sign_ignore_match(self, sig_file):
+        """Whether $SFS_SIGN_IGNORE allows skipping a signature update for sig_file.
+
+        $SFS_SIGN_IGNORE can be "1" to ignore all missing signing keys,
+        or a colon-separated list of signature file paths for which the
+        update should be skipped (ex. "/path1/file1/aaa.sig:/path2/zzz.sig").
+        """
+        ignore = os.environ.get("SFS_SIGN_IGNORE", "")
+        if ignore == "1":
+            return True
+        if not ignore:
+            return False
+        local_sig_file = not isinstance(sig_file, FSPathURLMixin)
+        sig_paths = {sig_file.path}
+        if local_sig_file:
+            sig_paths.add(os.path.realpath(sig_file.path))
+        for entry in ignore.split(":"):
+            if not entry:
+                continue
+            if entry in sig_paths:
+                return True
+            if local_sig_file and os.path.realpath(entry) in sig_paths:
+                return True
+        return False
+
     def update_signature(self):
         """Re-create the ssh-keygen(1) signature of the checksum file, if one exists.
 
@@ -2232,14 +2257,29 @@ class ChecksumFile(FSPath):
         "ssh-keygen -Y sign -f <ed25519-key> -n file <checksum-file>".
         The signing key (ssh-keygen format private key) is read from the
         $SFS_SIGN_KEY environment variable.
+
+        Without $SFS_SIGN_KEY, the update fails, unless $SFS_SIGN_IGNORE is
+        set to "1" (ignore all signature updates) or is a colon-separated
+        list of signature file paths to ignore (ex. "aaa.sig:/dir/zzz.sig").
         """
         sig_file = FSPath(self.path + ".sig")
         if not sig_file.exists:
             return
         key_file = os.environ.get("SFS_SIGN_KEY")
         if not key_file:
-            warning("Not updating %s: $SFS_SIGN_KEY is not set", sig_file.path)
-            return
+            if self._sign_ignore_match(sig_file):
+                warning(
+                    "Not updating %s: $SFS_SIGN_KEY is not set, "
+                    "but ignored via $SFS_SIGN_IGNORE",
+                    sig_file.path,
+                )
+                return
+            raise BadArgumentsError(
+                "$SFS_SIGN_KEY is not set: cannot update %s "
+                '(set $SFS_SIGN_IGNORE=1 to ignore all signature updates, '
+                'or list the signature file path(s) in $SFS_SIGN_IGNORE)'
+                % sig_file.path
+            )
         with self.open("rb") as f:
             content = f.read()
         with tempfile.TemporaryDirectory(prefix="lbu-sig-") as tmp_dir:
