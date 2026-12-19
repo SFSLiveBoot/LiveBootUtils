@@ -2170,6 +2170,34 @@ class Downloader(object):
 
 dl = Downloader()
 
+DEFAULT_SIGN_KEY = "/etc/lbu/sfs-sign.key"
+DEFAULT_SIGN_PUBKEY = "/etc/lbu/sfs-sign.pub"
+
+
+def sign_key_file():
+    """Path of the ssh-keygen private key for checksum signatures.
+
+    $SFS_SIGN_KEY takes precedence; falls back to DEFAULT_SIGN_KEY
+    (%s) if it is not set and that file exists.  Returns None if
+    neither is available.""" % DEFAULT_SIGN_KEY
+    key_file = os.environ.get("SFS_SIGN_KEY")
+    if key_file:
+        return key_file
+    if os.path.isfile(DEFAULT_SIGN_KEY):
+        return DEFAULT_SIGN_KEY
+    return None
+
+
+def sign_pubkey_data():
+    """ed25519 public key for checksum verification, as key data or a path.
+
+    $SFS_SIGN_PUBKEY takes precedence; falls back to DEFAULT_SIGN_PUBKEY
+    (%s) if it is not set and that file exists.""" % DEFAULT_SIGN_PUBKEY
+    key_data = os.environ.get("SFS_SIGN_PUBKEY", "")
+    if not key_data and os.path.isfile(DEFAULT_SIGN_PUBKEY):
+        return DEFAULT_SIGN_PUBKEY
+    return key_data
+
 
 class ChecksumFile(FSPath):
     std_name = "SHA256SUMS"
@@ -2251,25 +2279,27 @@ class ChecksumFile(FSPath):
 
     def _sign_missing_key_error(self, sig_file):
         return BadArgumentsError(
-            "$SFS_SIGN_KEY is not set: cannot update %s "
-            '(set $SFS_SIGN_IGNORE=1 to ignore all signature updates, '
-            'or list the signature file path(s) in $SFS_SIGN_IGNORE)'
-            % sig_file.path
+            "no signing key ($SFS_SIGN_KEY not set, %s does not exist): "
+            "cannot update %s "
+            '(set $SFS_SIGN_KEY or %s, set $SFS_SIGN_IGNORE=1 to ignore '
+            'all signature updates, or list the signature file path(s) in '
+            '$SFS_SIGN_IGNORE)'
+            % (DEFAULT_SIGN_KEY, sig_file.path, DEFAULT_SIGN_KEY)
         )
 
     def check_sign_ready(self):
         """Check that the signature of this checksum file can be updated.
 
         A signature update is needed when a .sig file exists next to the
-        checksum file. It can proceed when $SFS_SIGN_KEY is set, or when
-        $SFS_SIGN_IGNORE allows skipping this signature. Raise
-        BadArgumentsError otherwise, so that callers can check this before
-        starting costly operations like copying data or building SFS.
-        """
+        checksum file. It can proceed when a signing key is available
+        ($SFS_SIGN_KEY set, or %s existing), or when $SFS_SIGN_IGNORE
+        allows skipping this signature. Raise BadArgumentsError otherwise,
+        so that callers can check this before starting costly operations
+        like copying data or building SFS.""" % DEFAULT_SIGN_KEY
         sig_file = FSPath(self.path + ".sig")
         if not sig_file.exists:
             return
-        if os.environ.get("SFS_SIGN_KEY"):
+        if sign_key_file():
             return
         if self._sign_ignore_match(sig_file):
             return
@@ -2292,22 +2322,25 @@ class ChecksumFile(FSPath):
         created the same way as with make-ramdisk:
         "ssh-keygen -Y sign -f <ed25519-key> -n file <checksum-file>".
         The signing key (ssh-keygen format private key) is read from the
-        $SFS_SIGN_KEY environment variable.
+        $SFS_SIGN_KEY environment variable, or from %s if $SFS_SIGN_KEY
+        is not set and that file exists.
 
-        Without $SFS_SIGN_KEY, the update fails, unless $SFS_SIGN_IGNORE is
+        Without a signing key, the update fails, unless $SFS_SIGN_IGNORE is
         set to "1" (ignore all signature updates) or is a colon-separated
         list of signature file paths to ignore (ex. "aaa.sig:/dir/zzz.sig").
-        """
+        """ % DEFAULT_SIGN_KEY
         sig_file = FSPath(self.path + ".sig")
         if not sig_file.exists:
             return
-        key_file = os.environ.get("SFS_SIGN_KEY")
+        key_file = sign_key_file()
         if not key_file:
             if self._sign_ignore_match(sig_file):
                 warning(
-                    "Not updating %s: $SFS_SIGN_KEY is not set, "
-                    "but ignored via $SFS_SIGN_IGNORE",
+                    "Not updating %s: no signing key ($SFS_SIGN_KEY not "
+                    "set, %s does not exist), but ignored via "
+                    "$SFS_SIGN_IGNORE",
                     sig_file.path,
+                    DEFAULT_SIGN_KEY,
                 )
                 return
             raise self._sign_missing_key_error(sig_file)
@@ -2351,25 +2384,28 @@ class ChecksumFile(FSPath):
         The signature file <checksum-file>.sig is expected next to the
         checksum file, created with "ssh-keygen -Y sign". The ed25519
         public key for verification is read from the $SFS_SIGN_PUBKEY
-        environment variable, either as the key data itself (like the
-        cksum_pkey= boot parameter: "ssh-ed25519 <base64>" or just the
-        base64 part) or as the path of a public key file.
+        environment variable, or from %s if $SFS_SIGN_PUBKEY is not set
+        and that file exists; it can be either as the key data itself
+        (like the cksum_pkey= boot parameter: "ssh-ed25519 <base64>" or
+        just the base64 part) or as the path of a public key file.
 
-        Does nothing if there is no signature file, or no public key is set.
-        Raises BadArgumentsError if verification is not successful.
-        """
+        Does nothing if there is no signature file, or no public key is
+        available. Raises BadArgumentsError if verification is not
+        successful.""" % DEFAULT_SIGN_PUBKEY
         sig_file = FSPath(self.path + ".sig")
         if not sig_file.exists:
             return
-        key_data = os.environ.get("SFS_SIGN_PUBKEY", "")
+        key_data = sign_pubkey_data()
         if key_data and os.path.isfile(key_data):
             with open(key_data) as key_f:
                 key_data = key_f.readline()
         key_data = key_data.strip()
         if not key_data:
             warning(
-                "Not verifying %s signature: $SFS_SIGN_PUBKEY is not set",
+                "Not verifying %s signature: no public key ($SFS_SIGN_PUBKEY "
+                "not set, %s does not exist)",
                 sig_file.path,
+                DEFAULT_SIGN_PUBKEY,
             )
             return
         key_parts = key_data.split()
@@ -2459,8 +2495,9 @@ class SourceChecksums(object):
     When the source of update-sfs has a SHA256SUMS file, the SFS files to be
     installed must be listed in it, and their data must match the recorded
     checksum. If the source also has a SHA256SUMS.sig signature, it is
-    verified with the public key from $SFS_SIGN_PUBKEY (see
-    ChecksumFile.verify_signature); without a public key, the checksums of
+    verified with the public key from $SFS_SIGN_PUBKEY (or
+    /etc/lbu/sfs-sign.pub, see ChecksumFile.verify_signature); without a
+    public key, the checksums of
     the retrieved files are still verified against the checksum file.
     """
 
@@ -3821,7 +3858,7 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
 
 @cli_func(desc="Verify the .sig signature of a file (local path or http(s) URL)")
 def verify_sig(target):
-    """Verify the ssh-keygen signature <target>.sig of <target>, using the ed25519 public key from $SFS_SIGN_PUBKEY."""
+    """Verify the ssh-keygen signature <target>.sig of <target>, using the ed25519 public key from $SFS_SIGN_PUBKEY (or /etc/lbu/sfs-sign.pub)."""
     target_f = ChecksumFile(target)
     if not target_f.exists:
         raise BadArgumentsError("no such file: %s" % target)
@@ -3834,7 +3871,7 @@ def verify_sig(target):
 
 @cli_func(desc="Re-create the .sig signature of a file (local path or http(s) URL)")
 def update_sig(target):
-    """Re-create the ssh-keygen signature <target>.sig of <target>, using the ed25519 private key from $SFS_SIGN_KEY."""
+    """Re-create the ssh-keygen signature <target>.sig of <target>, using the ed25519 private key from $SFS_SIGN_KEY (or /etc/lbu/sfs-sign.key)."""
     target_f = ChecksumFile(target)
     if not target_f.exists:
         raise BadArgumentsError("no such file: %s" % target)

@@ -32,13 +32,15 @@ locally).
 
 If a `SHA256SUMS.sig` signature file exists next to the checksum file, it is
 re-created after updates with `ssh-keygen -Y sign`, using the ed25519 private
-key given in `$SFS_SIGN_KEY`:
+key given in `$SFS_SIGN_KEY` (or in `/etc/lbu/sfs-sign.key`, if the variable
+is not set and that file exists):
 
 - create a signing key: `ssh-keygen -t ed25519 -N "" -f ~/.ssh/sfs-cksum.key`
 - for lbu to re-sign: `export SFS_SIGN_KEY=~/.ssh/sfs-cksum.key`
 - to sign manually: `ssh-keygen -Y sign -f $SFS_SIGN_KEY -n file SHA256SUMS`
 
-The signing conditions (`$SFS_SIGN_KEY` set, or `$SFS_SIGN_IGNORE` covering
+The signing conditions (a signing key available — `$SFS_SIGN_KEY` set or
+`/etc/lbu/sfs-sign.key` existing — or `$SFS_SIGN_IGNORE` covering
 the signature) are checked up-front, before `update-sfs`, `rebuild-sfs` or
 `cp2sfs` start copying data or building, so that they fail early instead of
 after the costly work is done.
@@ -51,8 +53,9 @@ When the update source (a local directory or an http/WebDAV URL) has its own
 that their data matches the recorded checksums before replacing anything (a
 component failing the check is not installed, the new file is kept as
 `<name>.FAILED.<stamp>`). If the source also has `SHA256SUMS.sig`, its
-signature is verified against `$SFS_SIGN_PUBKEY` — the ed25519 public key
+signature is verified against `$SFS_SIGN_PUBKEY` (or `/etc/lbu/sfs-sign.pub`,
+if the variable is not set and that file exists) — the ed25519 public key
 either as key data ("ssh-ed25519 <base64>", like the `cksum_pkey=` parameter)
 or as the path of a `.pub` file — and an invalid signature aborts the update.
-Without `$SFS_SIGN_PUBKEY`, the checksums of retrieved files are still
+Without a public key available, the checksums of retrieved files are still
 verified, only the signature of the checksum file is not.
