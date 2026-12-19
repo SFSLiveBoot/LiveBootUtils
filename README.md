@@ -38,6 +38,11 @@ key given in `$SFS_SIGN_KEY`:
 - for lbu to re-sign: `export SFS_SIGN_KEY=~/.ssh/sfs-cksum.key`
 - to sign manually: `ssh-keygen -Y sign -f $SFS_SIGN_KEY -n file SHA256SUMS`
 
+The signing conditions (`$SFS_SIGN_KEY` set, or `$SFS_SIGN_IGNORE` covering
+the signature) are checked up-front, before `update-sfs`, `rebuild-sfs` or
+`cp2sfs` start copying data or building, so that they fail early instead of
+after the costly work is done.
+
 On boot, the ramdisk verifies the signature with the `cksum_pkey=` parameter
 (see [make-ramdisk](https://github.com/SFSLiveBoot/make-ramdisk)).
 

@@ -2249,6 +2249,42 @@ class ChecksumFile(FSPath):
                 return True
         return False
 
+    def _sign_missing_key_error(self, sig_file):
+        return BadArgumentsError(
+            "$SFS_SIGN_KEY is not set: cannot update %s "
+            '(set $SFS_SIGN_IGNORE=1 to ignore all signature updates, '
+            'or list the signature file path(s) in $SFS_SIGN_IGNORE)'
+            % sig_file.path
+        )
+
+    def check_sign_ready(self):
+        """Check that the signature of this checksum file can be updated.
+
+        A signature update is needed when a .sig file exists next to the
+        checksum file. It can proceed when $SFS_SIGN_KEY is set, or when
+        $SFS_SIGN_IGNORE allows skipping this signature. Raise
+        BadArgumentsError otherwise, so that callers can check this before
+        starting costly operations like copying data or building SFS.
+        """
+        sig_file = FSPath(self.path + ".sig")
+        if not sig_file.exists:
+            return
+        if os.environ.get("SFS_SIGN_KEY"):
+            return
+        if self._sign_ignore_match(sig_file):
+            return
+        raise self._sign_missing_key_error(sig_file)
+
+    @classmethod
+    def check_sign_ready_for(cls, target):
+        """Check signature-readiness of the checksum file to update for target.
+
+        Does nothing if there is no checksum file to update for target.
+        """
+        cksum_file = cls.resolve_for(target)
+        if cksum_file:
+            cksum_file.check_sign_ready()
+
     def update_signature(self):
         """Re-create the ssh-keygen(1) signature of the checksum file, if one exists.
 
@@ -2274,12 +2310,7 @@ class ChecksumFile(FSPath):
                     sig_file.path,
                 )
                 return
-            raise BadArgumentsError(
-                "$SFS_SIGN_KEY is not set: cannot update %s "
-                '(set $SFS_SIGN_IGNORE=1 to ignore all signature updates, '
-                'or list the signature file path(s) in $SFS_SIGN_IGNORE)'
-                % sig_file.path
-            )
+            raise self._sign_missing_key_error(sig_file)
         with self.open("rb") as f:
             content = f.read()
         with tempfile.TemporaryDirectory(prefix="lbu-sig-") as tmp_dir:
@@ -2672,6 +2703,8 @@ class SFSFile(FSPath):
         return mnt
 
     def rebuild_and_replace(self, source=None, env=None):
+        # check signing conditions up-front, before starting the build
+        ChecksumFile.check_sign_ready_for(self)
         builder = SFSBuilder(self, source)
         extra_binds = os.environ.get("BUILD_EXTRA_BINDS")
         if extra_binds:
@@ -3602,6 +3635,8 @@ def rebuild_sfs(target, source=None, *env_vars):
 @cli_func(desc="add file to existing sfs")
 def cp2sfs(target, *files):
     sfs = SFSFile(target)
+    # check signing conditions up-front, before copying data and building
+    ChecksumFile.check_sign_ready_for(sfs)
     builder = SFSBuilder(sfs)
     run_command(["cp", "--parents", "-avt", builder.dest_dir.path] + list(files))
     builder.make_sfs()
@@ -3750,6 +3785,9 @@ def update_sfs(source_dir, no_act=False, *target_dirs):
             if src_sfs is None:
                 warning("Not found from update source, skipping: %s", dst_sfs.basename)
             elif src_sfs.create_stamp > dst_sfs.create_stamp:
+                if not no_act and dst_sfs.checksum_file:
+                    # check signing conditions up-front, before copying data
+                    dst_sfs.checksum_file.check_sign_ready()
                 expected_checksum = None
                 if not no_act:
                     try:
